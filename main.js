@@ -6,8 +6,12 @@ const os = require('os');
 const fs = require('fs');
 const Groq = require('groq-sdk');
 
+const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434';
+const OLLAMA_MODEL = process.env.OLLAMA_MODEL || '';
+const LOCAL_ONLY = (process.env.LOCAL_ONLY || (OLLAMA_MODEL ? 'true' : 'false')).toLowerCase() === 'true';
+
 console.log("[Main] JARVIS Core Initializing...");
-console.log(`[Main] Environment: SARVAM_KEY=${process.env.SARVAM_API_KEY ? 'Present' : 'Missing'}, GROQ_KEY=${process.env.GROQ_API_KEY ? 'Present' : 'Missing'}, OPENROUTER_KEY=${process.env.OPENROUTER_API_KEY ? 'Present' : 'Missing'}`);
+console.log(`[Main] Environment: SARVAM_KEY=${process.env.SARVAM_API_KEY ? 'Present' : 'Missing'}, GROQ_KEY=${process.env.GROQ_API_KEY ? 'Present' : 'Missing'}, OPENROUTER_KEY=${process.env.OPENROUTER_API_KEY ? 'Present' : 'Missing'}, OLLAMA_MODEL=${OLLAMA_MODEL || 'Missing'}, LOCAL_ONLY=${LOCAL_ONLY}`);
 
 // ── Groq API Key Rotation Pool ───────────────────────────────────────────
 const GROQ_KEYS = [
@@ -17,14 +21,64 @@ const GROQ_KEYS = [
 ].filter(Boolean); // Remove undefined/empty keys
 
 let currentKeyIndex = 0;
-let groq = new Groq({ apiKey: GROQ_KEYS[currentKeyIndex] });
+let groq = GROQ_KEYS.length > 0 ? new Groq({ apiKey: GROQ_KEYS[currentKeyIndex] }) : null;
 
-console.log(`[Groq] Key pool initialized with ${GROQ_KEYS.length} key(s). Active: Key #${currentKeyIndex + 1}`);
+console.log(`[Groq] Key pool initialized with ${GROQ_KEYS.length} key(s).${GROQ_KEYS.length > 0 ? ` Active: Key #${currentKeyIndex + 1}` : ' Groq handlers will stay disabled unless a key is provided.'}`);
+
+function hasOllamaConfigured() {
+  return Boolean(OLLAMA_MODEL);
+}
+
+function getProjectPythonCommand() {
+  const candidates = process.platform === 'win32'
+    ? [path.join(__dirname, '.venv', 'Scripts', 'python.exe'), 'python']
+    : [path.join(__dirname, '.venv', 'bin', 'python'), 'python3'];
+
+  return candidates.find(candidate => candidate.includes(path.sep) ? fs.existsSync(candidate) : true);
+}
+
+function normalizeMessagesForOllama(messages) {
+  return messages.map(message => {
+    const role = ['system', 'user', 'assistant'].includes(message.role) ? message.role : 'user';
+    return {
+      role,
+      content: message.content || 'Result processed.'
+    };
+  });
+}
+
+async function chatWithOllama(messages, contextLabel) {
+  if (!hasOllamaConfigured()) {
+    throw new Error('OLLAMA_MODEL is not configured');
+  }
+
+  console.log(`[Ollama] ${contextLabel} using ${OLLAMA_MODEL} via ${OLLAMA_BASE_URL}`);
+  const response = await fetch(`${OLLAMA_BASE_URL}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: OLLAMA_MODEL,
+      messages: normalizeMessagesForOllama(messages),
+      stream: false,
+    })
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Ollama request failed (${response.status}): ${errorText || response.statusText}`);
+  }
+
+  const data = await response.json();
+  return data.message?.content || '';
+}
 
 /**
  * Rotates to the next Groq API key. Returns true if rotated, false if all keys exhausted.
  */
 function rotateGroqKey(reason) {
+  if (GROQ_KEYS.length === 0) {
+    return false;
+  }
   currentKeyIndex = (currentKeyIndex + 1) % GROQ_KEYS.length;
   groq = new Groq({ apiKey: GROQ_KEYS[currentKeyIndex] });
   console.log(`[Groq] 🔄 Rotated to Key #${currentKeyIndex + 1} (Reason: ${reason})`);
@@ -57,9 +111,10 @@ async function setupMCP() {
   try {
     const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
     const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
+    const pythonCommand = getProjectPythonCommand();
 
     const transport = new StdioClientTransport({
-      command: os.platform() === 'win32' ? 'python' : 'python3',
+      command: pythonCommand,
       args: [path.join(__dirname, 'mcp_server.py')]
     });
 
@@ -71,7 +126,7 @@ async function setupMCP() {
     });
 
     await mcpClient.connect(transport);
-    console.log("[MCP] Connected to Python FastMCP Server!");
+    console.log(`[MCP] Connected to Python FastMCP Server via ${pythonCommand}!`);
   } catch (e) {
     console.error("[MCP] Error setting up MCP:", e);
   }
@@ -91,6 +146,7 @@ let server;
 const cors = require('cors');
 
 function startLocalServer() {
+  return new Promise((resolve, reject) => {
   const app = express();
   const port = 3000;
 
@@ -103,8 +159,11 @@ function startLocalServer() {
   app.use(express.static(__dirname));
 
   server = http.createServer(app);
-  server.listen(port, '0.0.0.0', () => {
-    console.log(`[Main] Local JARVIS Server serving ${__dirname} at http://localhost:${port}`);
+    server.once('error', reject);
+    server.listen(port, '0.0.0.0', () => {
+      console.log(`[Main] Local JARVIS Server serving ${__dirname} at http://localhost:${port}`);
+      resolve();
+    });
   });
 }
 
@@ -196,7 +255,7 @@ app.whenReady().then(async () => {
     return true;
   });
 
-  startLocalServer();
+  await startLocalServer();
   createWindow();
 });
 
@@ -346,6 +405,12 @@ ipcMain.on('close-window', () => {
 
 // ── Groq TTS Handler (with Key Rotation) ─────────────────────────────────
 ipcMain.handle('groq-tts', async (event, text) => {
+  if (LOCAL_ONLY) {
+    return { success: false, error: 'LOCAL_ONLY mode enabled' };
+  }
+  if (!groq) {
+    return { success: false, error: 'GROQ_API_KEY not set' };
+  }
   const maxRetries = GROQ_KEYS.length;
   for (let attempt = 0; attempt < maxRetries; attempt++) {
     try {
@@ -376,6 +441,9 @@ ipcMain.handle('groq-tts', async (event, text) => {
 
 // ── Sarvam TTS Handler (Bulbul v1) ───────────────────────────────────────
 ipcMain.handle('sarvam-tts', async (event, text) => {
+  if (LOCAL_ONLY) {
+    return { success: false, error: 'LOCAL_ONLY mode enabled' };
+  }
   try {
     console.log(`[Sarvam TTS] Generating speech for: "${text.substring(0, 50)}..."`);
 
@@ -415,6 +483,30 @@ ipcMain.handle('sarvam-tts', async (event, text) => {
 
 // ── Groq Chat Handler (with Key Rotation) ────────────────────────────────
 ipcMain.handle('groq-chat', async (event, messages) => {
+  if (LOCAL_ONLY) {
+    try {
+      const reply = await chatWithOllama(messages, 'Local-only chat');
+      return { success: true, reply, messages };
+    } catch (err) {
+      console.error('[Ollama] Local-only chat error:', err.message);
+      return { success: false, error: err.message };
+    }
+  }
+
+  if (!groq) {
+    if (!hasOllamaConfigured()) {
+      return { success: false, error: 'No Groq key configured and OLLAMA_MODEL is not set' };
+    }
+
+    try {
+      const reply = await chatWithOllama(messages, 'Fast routing fallback');
+      return { success: true, reply, messages };
+    } catch (err) {
+      console.error('[Ollama] Fast routing error:', err.message);
+      return { success: false, error: err.message };
+    }
+  }
+
   const maxKeyRetries = GROQ_KEYS.length;
 
   for (let keyAttempt = 0; keyAttempt < maxKeyRetries; keyAttempt++) {
@@ -553,8 +645,17 @@ ipcMain.handle('mcp-tool', async (event, toolName, args) => {
 // ── Gemini Chat Handler (Final Response) ──────────────────────────────────
 ipcMain.handle('gemini-chat', async (event, messages) => {
   try {
+    if (LOCAL_ONLY) {
+      const reply = await chatWithOllama(messages, 'Local-only primary chat');
+      return { success: true, reply };
+    }
+
     const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) throw new Error("GEMINI_API_KEY is not defined");
+    if (!apiKey) {
+      if (!hasOllamaConfigured()) throw new Error('GEMINI_API_KEY is not defined and OLLAMA_MODEL is not set');
+      const reply = await chatWithOllama(messages, 'Primary chat fallback');
+      return { success: true, reply };
+    }
 
     const contents = messages
       .filter(m => m.role === 'user' || m.role === 'assistant')
@@ -591,8 +692,27 @@ ipcMain.handle('gemini-chat', async (event, messages) => {
 let openRouterAbort = null; // Dedup: cancel in-flight requests if user barges in
 
 ipcMain.handle('openrouter-chat', async (event, { messages, useReasoning = true }) => {
+  if (LOCAL_ONLY) {
+    try {
+      const reply = await chatWithOllama(messages, 'Local-only fallback chat');
+      return { success: true, reply, model: OLLAMA_MODEL, reasoning_details: null, latencyMs: null, usage: null };
+    } catch (err) {
+      console.error('[Ollama] Local-only fallback chat error:', err.message);
+      return { success: false, error: err.message };
+    }
+  }
+
   const apiKey = process.env.OPENROUTER_API_KEY;
-  if (!apiKey) return { success: false, error: 'OPENROUTER_API_KEY not set' };
+  if (!apiKey) {
+    if (!hasOllamaConfigured()) return { success: false, error: 'OPENROUTER_API_KEY not set and OLLAMA_MODEL is not set' };
+    try {
+      const reply = await chatWithOllama(messages, 'Fallback chat');
+      return { success: true, reply, model: OLLAMA_MODEL, reasoning_details: null, latencyMs: null, usage: null };
+    } catch (err) {
+      console.error('[Ollama] Fallback chat error:', err.message);
+      return { success: false, error: err.message };
+    }
+  }
 
   // Cancel any previous in-flight request (barge-in support)
   if (openRouterAbort) {
@@ -694,8 +814,16 @@ ipcMain.handle('openrouter-chat', async (event, { messages, useReasoning = true 
 
 // ── Groq STT Handler (Whisper, with Key Rotation) ───────────────────────
 ipcMain.handle('groq-stt', async (event, buffer) => {
+  if (LOCAL_ONLY) {
+    return { success: false, error: 'LOCAL_ONLY mode enabled' };
+  }
   const tempPath = path.join(os.tmpdir(), `jarvis_audio_${Date.now()}.webm`);
   fs.writeFileSync(tempPath, Buffer.from(buffer));
+
+  if (!groq) {
+    if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    return { success: false, error: 'GROQ_API_KEY not set' };
+  }
 
   const maxRetries = GROQ_KEYS.length;
   for (let attempt = 0; attempt < maxRetries; attempt++) {
@@ -723,6 +851,9 @@ ipcMain.handle('groq-stt', async (event, buffer) => {
 
 // ── Sarvam STT Handler (Saaras v3) ───────────────────────────────────────
 ipcMain.handle('sarvam-stt', async (event, buffer) => {
+  if (LOCAL_ONLY) {
+    return { success: false, error: 'LOCAL_ONLY mode enabled' };
+  }
   try {
     console.log(`[Sarvam STT] Processing audio buffer (${buffer.byteLength} bytes)...`);
 

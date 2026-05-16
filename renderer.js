@@ -15,10 +15,13 @@ let isProcessing = false;
 let isSpeaking = false;
 let isUserSpeaking = false;
 let autoListen = true; // Always-on listening mode
+let lastSpeechEndTime = 0; // Timestamp when TTS last finished
+const ECHO_COOLDOWN_MS = 1500; // Ignore Vosk results for 1.5s after TTS ends
 let usePremiumSTT = true; // Set to true for Local Package STT
 let STT_ENGINE = 'VOSK'; // 'VOSK', 'GROQ', 'SARVAM', 'SONIOX', 'WEB'
 let conversationHistory = [];
 let useGroqTTS = false; // DISABLED: Using local voice as requested
+let localOnlyMode = false;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // PERSISTENT MEMORY SYSTEM — Remembers user facts across sessions
@@ -154,11 +157,43 @@ const STT_COOLDOWN = 1500;
 
 const HALLUCINATION_PHRASES = [
   "mbc 뉴스", "kim seong-hyun", "thanks for watching", "subscribe", 
-  "please subscribe", "thank you", "okay.", "сейчас спрашиваем", "бруль",
-  "subtitle", "watching", "you", "hello", "am", "obrigado", "tchau", "valeu",
+  "please subscribe", "okay.", "сейчас спрашиваем", "бруль",
+  "subtitle", "watching", "obrigado", "tchau", "valeu",
   "gracias", "adios", "hola", "por favor", "suscríbete", "ver", "mira",
-  "thank you.", "thank you", "yeah.", "yeah", "yes.", "yes", "and", "look", "so"
+  "thank you.", "yeah.", "yes."
 ];
+
+const ACTION_PREFIXES = [
+  'open', 'launch', 'start', 'close', 'search', 'find', 'look up', 'go to',
+  'play', 'pause', 'resume', 'stop', 'mute', 'unmute', 'increase', 'decrease',
+  'turn up', 'turn down', 'lock', 'shutdown', 'restart', 'setup', 'set up', 'call'
+];
+
+function normalizeSpokenText(text) {
+  let normalized = text.toLowerCase().trim();
+
+  // Strip common Vosk leading-word artifacts ("the", "a", "an", "oh", "um", "uh")
+  normalized = normalized.replace(/^(the|a|an|oh|um|uh|so|well|and)\s+/i, '');
+
+  normalized = normalized
+    .replace(/\bwhat(?:'| i)?s app\b/g, 'whatsapp')
+    .replace(/\bwhats app\b/g, 'whatsapp')
+    .replace(/\bwhat sad\b/g, 'whatsapp')
+    .replace(/\bwhat sap\b/g, 'whatsapp')
+    .replace(/\bwhat's up\b/g, match => normalized.startsWith('open ') || normalized.startsWith('launch ') ? 'whatsapp' : match);
+
+  normalized = normalized.replace(/\s+/g, ' ').trim();
+  return normalized;
+}
+
+function looksLikeActionRequest(text) {
+  return ACTION_PREFIXES.some(prefix => text.startsWith(prefix));
+}
+
+function isHallucinationText(text) {
+  const normalized = normalizeSpokenText(text);
+  return HALLUCINATION_PHRASES.some(phrase => normalized === phrase || normalized === phrase.replace(/[.]/g, ''));
+}
 
 // ── CLOCK & UI LOOP ──
 setInterval(() => {
@@ -203,6 +238,14 @@ let angleOffset = 0;
 
 async function initWebAudio() {
   try {
+    if (window.assistant && window.assistant.getEnv) {
+      localOnlyMode = (await window.assistant.getEnv('LOCAL_ONLY')) === 'true';
+      if (localOnlyMode) {
+        usePremiumSTT = false;
+        useGroqTTS = false;
+      }
+    }
+
     // Check/Request OS-level permission first
     if (window.assistant && window.assistant.requestMicPermission) {
       const granted = await window.assistant.requestMicPermission();
@@ -384,7 +427,7 @@ function initNativeSpeech() {
   } else if (!usePremiumSTT && (window.webkitSpeechRecognition || window.speechRecognition)) {
     initWebkitSpeech();
     console.log("[Speech] Using FREE Native Web Speech STT.");
-  } else if (window.assistant && (window.assistant.groqSTT || window.assistant.sarvamSTT)) {
+  } else if (!localOnlyMode && window.assistant && (window.assistant.groqSTT || window.assistant.sarvamSTT)) {
     initCloudSTT();
     console.log(`[Speech] Using Premium ${STT_ENGINE} STT.`);
   } else {
@@ -447,8 +490,13 @@ function initSonioxSTT() {
 async function initVoskSTT() {
   try {
     jarvisTextEl.textContent = "Loading local STT package...";
+    const modelUrl = 'http://localhost:3000/models/en-us-lgraph.zip';
+    const modelCheck = await fetch(modelUrl, { method: 'HEAD' });
+    if (!modelCheck.ok) {
+      throw new Error(`Local Vosk model not found (${modelCheck.status})`);
+    }
     // Loading from tar.gz is more robust for vosk-browser over HTTP
-    const model = await Vosk.createModel('http://localhost:3000/models/en-us.tar.gz');
+    const model = await Vosk.createModel(modelUrl);
     voskModel = model;
     
     // We'll use Vosk for continuous transcription
@@ -541,9 +589,10 @@ async function initVoskSTT() {
     console.log("[Speech] Local Vosk STT Active.");
   } catch (err) {
     console.error("[Vosk] Initialization Error:", err);
-    jarvisTextEl.textContent = "Local STT failed. Falling back to Groq.";
-    STT_ENGINE = 'GROQ';
-    initCloudSTT();
+    jarvisTextEl.textContent = "Local STT unavailable. Falling back to browser speech recognition.";
+    STT_ENGINE = 'WEB';
+    usePremiumSTT = false;
+    initNativeSpeech();
   }
 }
 
@@ -566,9 +615,11 @@ function initWebkitSpeech() {
     if (event.error === 'network') {
       nativeErrorCount++;
       if (nativeErrorCount > 3) {
-        console.warn("[Speech] Persistent network error. Falling back to Groq STT...");
-        usePremiumSTT = true;
-        initNativeSpeech();
+        console.warn("[Speech] Persistent network error. Browser STT unavailable.");
+        autoListen = false;
+        updateStatus('ONLINE');
+        jarvisTextEl.textContent = "Browser STT unavailable. Add a local Vosk model for offline speech input.";
+        try { recognition.stop(); } catch (e) {}
       }
     }
   };
@@ -614,6 +665,11 @@ function initWebkitSpeech() {
 }
 
 function initCloudSTT() {
+  if (localOnlyMode) {
+    jarvisTextEl.textContent = "Cloud STT disabled in local-only mode.";
+    return;
+  }
+
   if (!window.globalMicStream) {
     console.error("[VAD] No mic stream found.");
     return;
@@ -745,31 +801,51 @@ function checkVAD() {
   }
 }
 
+// Minimum word count to accept speech — single isolated words are almost always echo/noise
+const MIN_WORD_COUNT = 2;
+const ALLOWED_SINGLE_WORDS = [
+  'hello', 'hey', 'hi', 'stop', 'pause', 'resume', 'mute', 'unmute',
+  'louder', 'quieter', 'time', 'date', 'bye', 'goodbye', 'thanks',
+  'yes', 'no', 'cancel', 'repeat', 'help'
+];
+
 function handleSpeechResult(text, isFinal) {
   if (jarvisAsleep) {
-    // Completely ignore STT if asleep
     return;
   }
 
-  const lowText = text.toLowerCase().trim();
-  console.log(`[Speech] handleSpeechResult: "${text}" (Final: ${isFinal})`);
-  // Only ignore if we are currently PROCESSING (calling LLM)
+  const normalizedText = normalizeSpokenText(text);
+  console.log(`[Speech] handleSpeechResult: "${text}" -> "${normalizedText}" (Final: ${isFinal})`);
+
+  // Ignore during processing
   if (isProcessing) {
     console.warn("[Speech] Ignored: System is processing previous input.");
     return;
   }
-  const lowerText = text.toLowerCase();
-  
+
+  // Echo cooldown: ignore results shortly after TTS finishes
+  if (Date.now() - lastSpeechEndTime < ECHO_COOLDOWN_MS) {
+    console.warn(`[Speech] Ignored (echo cooldown): "${normalizedText}"`);
+    return;
+  }
+
   // Hallucination Filter
-  const isHallucination = HALLUCINATION_PHRASES.some(phrase => lowerText.includes(phrase)) && text.length < 25;
+  const isHallucination = text.length < 18 && isHallucinationText(text);
   if (isHallucination) {
     console.warn("[Speech] Hallucination detected and filtered:", text);
     return;
   }
 
-  userTextEl.textContent = text;
-  if (isFinal && text.trim().length > 1) { // Min 2 chars
-    processInput(text);
+  // Single-word filter: reject isolated words unless they're known commands
+  const wordCount = normalizedText.split(/\s+/).filter(w => w.length > 0).length;
+  if (wordCount < MIN_WORD_COUNT && !ALLOWED_SINGLE_WORDS.includes(normalizedText.toLowerCase())) {
+    console.warn(`[Speech] Rejected single-word noise: "${normalizedText}"`);
+    return;
+  }
+
+  userTextEl.textContent = normalizedText;
+  if (isFinal && normalizedText.length > 1) {
+    processInput(normalizedText);
   }
 }
 
@@ -1132,20 +1208,21 @@ async function processInput(text) {
     return;
   }
   
-  console.log(`[LLM] Processing Input: "${text}"`);
-  if (!text.trim() || text.length < 2) {
+  const normalizedText = normalizeSpokenText(text);
+  console.log(`[LLM] Processing Input: "${normalizedText}"`);
+  if (!normalizedText.trim() || normalizedText.length < 2) {
     console.warn("[LLM] Terminating: Empty or trivial text.");
     return;
   }
 
   // ── TRY LOCAL RESPONSE FIRST (No API needed) ──
-  const localReply = tryLocalResponse(text);
+  const localReply = looksLikeActionRequest(normalizedText) ? null : tryLocalResponse(normalizedText);
   if (localReply) {
     console.log(`[LLM] Local Response Match: "${localReply}"`);
     isProcessing = true;
     cmdsExecuted++;
     cmdsPillCount.textContent = cmdsExecuted;
-    conversationHistory.push({ role: 'user', content: text });
+    conversationHistory.push({ role: 'user', content: normalizedText });
     conversationHistory.push({ role: 'assistant', content: localReply });
     if (conversationHistory.length > 50) conversationHistory.shift();
     handleAIResponse(localReply);
@@ -1165,11 +1242,11 @@ async function processInput(text) {
   cmdsExecuted++;
   cmdsPillCount.textContent = cmdsExecuted;
 
-  conversationHistory.push({ role: 'user', content: text });
+  conversationHistory.push({ role: 'user', content: normalizedText });
 
   try {
     // ── UPDATE MEMORY & REBUILD PROMPT ──
-    extractAndStoreFacts(text);
+    extractAndStoreFacts(normalizedText);
     SYSTEM_PROMPT = buildSystemPrompt();
 
     // ── BUILD MESSAGES ──
@@ -1185,52 +1262,61 @@ async function processInput(text) {
       })
     ];
 
-    // ── STEP 1: FAST TOOL ROUTING (Groq) ──
-    // Groq is sub-500ms. We use it for intent detection and tool calling.
-    const groqResult = await window.assistant.groqChat([{ role: 'system', content: SYSTEM_PROMPT }, ...baseMessages])
-      .catch(err => ({ success: false, error: err.message }));
+    if (localOnlyMode) {
+      const localResult = await window.assistant.geminiChat(orMessages)
+        .catch(err => ({ success: false, error: err.message }));
 
-    if (groqResult.success && groqResult.reply) {
-      const replyTrimmed = groqResult.reply.trim();
-      
-      // If Groq identifies a tool call, execute and respond immediately
-      if (replyTrimmed.startsWith('{') && (replyTrimmed.includes('"action"') || replyTrimmed.includes('"success"'))) {
-        console.log(`[LLM] Fast-Path Tool Detected: ${replyTrimmed.substring(0, 50)}...`);
-        
-        // Execute tool context via OpenRouter for the "final" conversational response
-        const toolMessages = [...orMessages, { role: 'user', content: `[Tool Intent Detected]: ${replyTrimmed}\nExecute the tool and give a very brief confirmation.` }];
-        const toolOrResult = await window.assistant.geminiChat(toolMessages); // Switch to Gemini Flash for speed
-        
-        if (toolOrResult.success && toolOrResult.reply) {
-          handleAIResponse(toolOrResult.reply);
-          conversationHistory.push({ role: 'assistant', content: toolOrResult.reply });
-          return;
-        }
-        
-        // Final fallback for tools: just use Groq's reply
-        handleAIResponse(groqResult.reply);
+      if (localResult.success && localResult.reply) {
+        const reply = localResult.reply;
+        console.log(`[LLM] Local Response: ${reply.substring(0, 100)}...`);
+        conversationHistory.push({ role: 'assistant', content: reply });
+        handleAIResponse(reply);
         return;
       }
-    }
+    } else {
+      // ── STEP 1: FAST TOOL ROUTING (Groq) ──
+      // Groq is sub-500ms. We use it for intent detection and tool calling.
+      const groqResult = await window.assistant.groqChat([{ role: 'system', content: SYSTEM_PROMPT }, ...baseMessages])
+        .catch(err => ({ success: false, error: err.message }));
 
-    // ── STEP 2: CONVERSATIONAL RESPONSE (Gemini Flash) ──
-    // If no tool was detected, use Gemini Flash (lowest latency + smart)
-    const geminiResult = await window.assistant.geminiChat(orMessages)
-      .catch(err => ({ success: false, error: err.message }));
+      if (groqResult.success && groqResult.reply) {
+        const replyTrimmed = groqResult.reply.trim();
+        
+        // If Groq identifies a tool call, execute and respond immediately
+        if (replyTrimmed.startsWith('{') && (replyTrimmed.includes('"action"') || replyTrimmed.includes('"success"'))) {
+          console.log(`[LLM] Fast-Path Tool Detected: ${replyTrimmed.substring(0, 50)}...`);
+          
+          // Execute tool context via OpenRouter for the "final" conversational response
+          const toolMessages = [...orMessages, { role: 'user', content: `[Tool Intent Detected]: ${replyTrimmed}\nExecute the tool and give a very brief confirmation.` }];
+          const toolOrResult = await window.assistant.geminiChat(toolMessages);
+          
+          if (toolOrResult.success && toolOrResult.reply) {
+            handleAIResponse(toolOrResult.reply);
+            conversationHistory.push({ role: 'assistant', content: toolOrResult.reply });
+            return;
+          }
+          
+          handleAIResponse(groqResult.reply);
+          return;
+        }
+      }
 
-    if (geminiResult.success && geminiResult.reply) {
-      const reply = geminiResult.reply;
-      console.log(`[LLM] Gemini Flash Response: ${reply.substring(0, 100)}...`);
-      conversationHistory.push({ role: 'assistant', content: reply });
-      handleAIResponse(reply);
-      return;
-    }
+      const geminiResult = await window.assistant.geminiChat(orMessages)
+        .catch(err => ({ success: false, error: err.message }));
 
-    // ── STEP 3: FALLBACK (OpenRouter/Gemma) ──
-    const orResult = await window.assistant.openRouterChat({ messages: orMessages, useReasoning: false });
-    if (orResult.success && orResult.reply) {
-      handleAIResponse(orResult.reply);
-      return;
+      if (geminiResult.success && geminiResult.reply) {
+        const reply = geminiResult.reply;
+        console.log(`[LLM] Gemini Flash Response: ${reply.substring(0, 100)}...`);
+        conversationHistory.push({ role: 'assistant', content: reply });
+        handleAIResponse(reply);
+        return;
+      }
+
+      const orResult = await window.assistant.openRouterChat({ messages: orMessages, useReasoning: false });
+      if (orResult.success && orResult.reply) {
+        handleAIResponse(orResult.reply);
+        return;
+      }
     }
 
     throw new Error(`All engines failed.`);
@@ -1296,6 +1382,7 @@ function finishSpeakingState() {
   isSpeaking = false;
   isProcessing = false;
   ignoreAudio = false;
+  lastSpeechEndTime = Date.now(); // Start echo cooldown
   
   if (autoListen) {
     updateStatus('LISTENING');
@@ -1316,7 +1403,11 @@ async function speakTTS(text) {
 
   await waitForUser();
 
-  // USE SARVAM TTS (with automatic fallback to Groq/Web)
+  if (localOnlyMode) {
+    speakWebTTS(text);
+    return;
+  }
+
   speakSarvamTTS(text);
 }
 

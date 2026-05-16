@@ -32,10 +32,6 @@ yarn-debug.log*
 yarn-error.log*
 .eslintcache
 
-# Project specific
-models/en-us/
-models/en-us.tar.gz
+# Project specific - large binary model files
+models/
 audio/audio.mp3
-# Keeping the audio folder but ignoring the large files might be better?
-# Actually, the user might want to keep the models for the app to work offline.
-# But usually models are not committed to git.
